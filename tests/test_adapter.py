@@ -471,9 +471,12 @@ async def running(adapter):
     received = []
     agent = SimpleNamespace(steer=lambda text: True)
     state = SimpleNamespace(turn=SimpleNamespace(agent=agent, event=opening))
+    async def admit(event):
+        return event, event.source, False
+
     runner = SimpleNamespace(
         _startup_restore_in_progress=False, _session_key_for_source=lambda source: key,
-        _peek_session_state=lambda key: state, _is_user_authorized_for_source=lambda source: True,
+        _peek_session_state=lambda key: state, _hm_admit_event=admit,
         _try_agent_verb=lambda agent, verb, text, session, event: received.append((verb, text, event)) or True,
         _fold_into_running_turn=lambda *args: None,
     )
@@ -508,13 +511,11 @@ async def test_steer_rechecks_the_run_after_acknowledgement(adapter, api, runnin
     assert updates(api, "INV2") == [{"state": "queued", "steers": "INV1"}]
 
 
-@pytest.mark.parametrize("case", ["other turn", "sender blocked", "owner command", "attachment"])
-async def test_steering_preserves_the_session_sender_and_message_gates(adapter, api, running, case):
+@pytest.mark.parametrize("case", ["other turn", "owner command", "attachment"])
+async def test_steering_targets_the_live_turn_and_queues_commands_and_files(adapter, api, running, case):
     follow, received, _ = running
     if case == "other turn":
         follow["steers"] = "another turn"
-    elif case == "sender blocked":
-        adapter.gateway_runner._is_user_authorized_for_source = lambda source: False
     elif case == "owner command":
         follow["trigger"]["body"] = "[@Hermes](#member:AG1) /model"
     else:
@@ -528,10 +529,30 @@ async def test_steering_preserves_the_session_sender_and_message_gates(adapter, 
     assert "/v1/agent/invocations/INV2/ack" not in api.paths()
     if case == "other turn":
         assert updates(api, "INV2") == []
-    elif case == "sender blocked":
-        assert updates(api, "INV2")[0]["state"] == "failed"
     else:
         assert updates(api, "INV2") == [{"state": "queued", "steers": "INV1"}]
+
+
+@pytest.mark.parametrize("drop", [False, True])
+async def test_steering_delivers_only_the_event_returned_by_gateway_intake(adapter, api, running, drop):
+    from dataclasses import replace
+
+    follow, received, _ = running
+    seen = []
+
+    async def admit(event):
+        seen.append(event.message_id)
+        return None if drop else (replace(event, text="Reviewed correction"), event.source, False)
+
+    adapter.gateway_runner._hm_admit_event = admit
+    await adapter._deliver(follow)
+    assert seen == ["M4"]
+    if drop:
+        assert received == []
+        assert updates(api, "INV2") == [{"state": "failed", "steers": "INV1", "error": "Hermes did not accept this message."}]
+    else:
+        [(verb, text, event)] = received
+        assert (verb, text, event.text) == ("steer", "Reviewed correction", "Reviewed correction")
 
 
 async def test_relisting_confirms_an_accepted_steer_without_injecting_it_twice(adapter, api, running, monkeypatch):

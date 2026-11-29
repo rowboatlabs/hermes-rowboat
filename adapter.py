@@ -295,7 +295,7 @@ class RowboatAdapter(BasePlatformAdapter):
         self._declared: Optional[dict] = None  # the last capabilities Rowboat took
         self._declared_at = 0.0
         self._deliver_lock = asyncio.Lock()
-        self._steer_receipts: dict[str, bool] = {}  # keep the runtime result until Harbor confirms the update
+        self._steer_receipts: dict[str, dict] = {}  # keep the runtime result until Harbor confirms the update
         self._tasks: set[asyncio.Task] = set()  # frame handlers and turn watchers, cancelled on disconnect
 
     @property
@@ -430,7 +430,7 @@ class RowboatAdapter(BasePlatformAdapter):
             options.append(effort)
         runner = self._runner()
         steer = all(callable(getattr(runner, hook, None)) for hook in (
-            "_try_agent_verb", "_fold_into_running_turn", "_is_user_authorized_for_source", "_peek_session_state",
+            "_try_agent_verb", "_fold_into_running_turn", "_hm_admit_event", "_peek_session_state",
         ))
         body = {"stop": True, "steer": steer, "options": options}
         if body != self._declared and await self._api("POST", "/v1/agent/capabilities", body, quiet=False) is not None:
@@ -602,9 +602,6 @@ class RowboatAdapter(BasePlatformAdapter):
             # 2026-11-29: files and owner commands need the ordinary turn's media and command gates.
             await self._api("POST", path + "/update", {"state": "queued", "steers": target})
             return
-        if not runner._is_user_authorized_for_source(source):
-            await self._api("POST", path + "/update", {"state": "failed", "steers": target, "error": "Hermes does not allow this sender."})
-            return
         session = runner._session_key_for_source(source)
         state = runner._peek_session_state(session)
         live = state.turn if state else None
@@ -613,31 +610,38 @@ class RowboatAdapter(BasePlatformAdapter):
         agent = live.agent
         event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, message_id=trigger["messageId"],
                              allow_gateway_control=False)
-        self._steer_receipts[inv_id] = False
+        self._steer_receipts[inv_id] = {"state": "queued", "steers": target}
         if await self._api("POST", path + "/ack?steers=" + target) is None:
             return
-        # 2026-11-29: Hermes can finish while Harbor acknowledges. Match both the turn and
-        # the live agent before calling the same steering primitive as the native gateway.
-        current = runner._peek_session_state(session)
-        if (self._turns.get(key) is turn and key in self._active_sessions and turn.outcome is None
-                and current and current.turn.agent is agent
-                and getattr(current.turn.event, "message_id", None) == turn.message_id
-                and runner._try_agent_verb(agent, "steer", text, session, event=event)):
-            self._steer_receipts[inv_id] = True
-            self._dedup.is_duplicate(inv_id)
-            runner._fold_into_running_turn(agent, session, event)
+        # 2026-11-29: use the same message intake as an ordinary gateway turn. During restore
+        # Hermes would park its own replay, so leave that delivery in Harbor's queue.
+        if not runner._startup_restore_in_progress:
+            admitted = await runner._hm_admit_event(event)
+            if admitted is None:
+                self._steer_receipts[inv_id] = {"state": "failed", "steers": target, "error": "Hermes did not accept this message."}
+            else:
+                event, source, _ = admitted
+                # Hermes can finish during either await. Only the original live turn can take
+                # the admitted event, including any text rewritten by gateway intake hooks.
+                current = runner._peek_session_state(runner._session_key_for_source(source))
+                if (self._turns.get(key) is turn and key in self._active_sessions and turn.outcome is None
+                        and current is state and current.turn.agent is agent
+                        and getattr(current.turn.event, "message_id", None) == turn.message_id
+                        and runner._try_agent_verb(agent, "steer", event.text, session, event=event)):
+                    self._steer_receipts[inv_id] = {"state": "working", "folded": True}
+                    self._dedup.is_duplicate(inv_id)
+                    runner._fold_into_running_turn(agent, session, event)
         await self._report_steer(invocation)
 
     async def _report_steer(self, invocation: dict) -> None:
-        inv_id, target = invocation["id"], invocation["steers"]
-        accepted = self._steer_receipts.get(inv_id)
-        if accepted or self._dedup.contains(inv_id):
-            update = {"state": "working", "folded": True}
-        elif accepted is False:
-            update = {"state": "queued", "steers": target}
-        else:
-            # 2026-11-29: after a process restart the claim alone cannot prove delivery.
-            update = {"state": "failed", "steers": target, "error": "Hermes restarted before it could confirm this correction."}
+        inv_id = invocation["id"]
+        update = self._steer_receipts.get(inv_id)
+        if update is None:
+            if self._dedup.contains(inv_id):
+                update = {"state": "working", "folded": True}
+            else:
+                # 2026-11-29: after a process restart the claim alone cannot prove delivery.
+                update = {"state": "failed", "steers": invocation["steers"], "error": "Hermes restarted before it could confirm this correction."}
         if await self._api("POST", f"/v1/agent/invocations/{inv_id}/update", update, quiet=False) is not None:
             self._steer_receipts.pop(inv_id, None)
 
