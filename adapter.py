@@ -295,6 +295,7 @@ class RowboatAdapter(BasePlatformAdapter):
         self._declared: Optional[dict] = None  # the last capabilities Rowboat took
         self._declared_at = 0.0
         self._deliver_lock = asyncio.Lock()
+        self._steer_receipts: dict[str, bool] = {}  # keep the runtime result until Harbor confirms the update
         self._tasks: set[asyncio.Task] = set()  # frame handlers and turn watchers, cancelled on disconnect
 
     @property
@@ -427,18 +428,30 @@ class RowboatAdapter(BasePlatformAdapter):
         effort = _effort_option()
         if effort:
             options.append(effort)
-        body = {"stop": True, "options": options}
+        runner = self._runner()
+        steer = all(callable(getattr(runner, hook, None)) for hook in (
+            "_try_agent_verb", "_fold_into_running_turn", "_is_user_authorized_for_source", "_peek_session_state",
+        ))
+        body = {"stop": True, "steer": steer, "options": options}
         if body != self._declared and await self._api("POST", "/v1/agent/capabilities", body, quiet=False) is not None:
             self._declared = body
 
     async def _list(self) -> None:
+        previous_receipts = set(self._steer_receipts)
         listed = await self._api("GET", "/v1/agent/invocations")
         if listed is None:
             return
         adopting, self._adopting = self._adopting, False
-        for invocation in listed.get("invocations", []):
+        invocations = listed.get("invocations", [])
+        for inv_id in previous_receipts.difference(i["id"] for i in invocations):
+            self._steer_receipts.pop(inv_id, None)
+        for invocation in invocations:
             if invocation.get("state") == "pending":
                 await self._deliver(invocation)
+            elif invocation.get("steers"):
+                if not invocation.get("foldedAt"):
+                    async with self._deliver_lock:
+                        await self._report_steer(invocation)
             elif adopting and str(invocation.get("id") or "") not in self._by_invocation:
                 await self._adopt(invocation)
         # Decisions made while the live connection was away (spec §8 part 4: the list is the guarantee).
@@ -534,6 +547,9 @@ class RowboatAdapter(BasePlatformAdapter):
             author = str(trigger.get("authorId") or "")
             space, root, chat_id, source = await self._where(invocation)
             key = self._source_session_key(source)
+            if invocation.get("steers"):
+                await self._steer(invocation, key, source)
+                return
             if key in self._turns or key in self._active_sessions:
                 return  # its thread is busy here; Spaces holds it pending, the next list delivers it
             if self._dedup.is_duplicate(inv_id):
@@ -568,6 +584,62 @@ class RowboatAdapter(BasePlatformAdapter):
             turn.applied = await self._apply_options(event, invocation.get("options"))
             await self.handle_message(event)
             self._spawn(self._watch(key, turn))
+
+    async def _steer(self, invocation: dict, key: str, source) -> None:
+        target = invocation["steers"]
+        turn = self._turns.get(key)
+        runner = self._runner()
+        if not runner or not turn or turn.invocation_id != target or turn.outcome is not None:
+            return  # Harbor returns an unclaimed correction to the queue when this turn ends.
+        trigger = invocation["trigger"]
+        inv_id = invocation["id"]
+        path = f"/v1/agent/invocations/{inv_id}"
+        text = _readable(str(trigger.get("body") or ""), str(self._me.get("id") or ""))
+        command, _, argument = text.partition(" ")
+        if command.lower() == "/steer" and argument.strip():
+            text = argument.strip()
+        if _attachments(text, invocation["conversation"]["spaceId"]) or text.startswith("/"):
+            # 2026-11-29: files and owner commands need the ordinary turn's media and command gates.
+            await self._api("POST", path + "/update", {"state": "queued", "steers": target})
+            return
+        if not runner._is_user_authorized_for_source(source):
+            await self._api("POST", path + "/update", {"state": "failed", "steers": target, "error": "Hermes does not allow this sender."})
+            return
+        session = runner._session_key_for_source(source)
+        state = runner._peek_session_state(session)
+        live = state.turn if state else None
+        if not live or getattr(live.event, "message_id", None) != turn.message_id or not callable(getattr(live.agent, "steer", None)):
+            return
+        agent = live.agent
+        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, message_id=trigger["messageId"],
+                             allow_gateway_control=False)
+        self._steer_receipts[inv_id] = False
+        if await self._api("POST", path + "/ack?steers=" + target) is None:
+            return
+        # 2026-11-29: Hermes can finish while Harbor acknowledges. Match both the turn and
+        # the live agent before calling the same steering primitive as the native gateway.
+        current = runner._peek_session_state(session)
+        if (self._turns.get(key) is turn and key in self._active_sessions and turn.outcome is None
+                and current and current.turn.agent is agent
+                and getattr(current.turn.event, "message_id", None) == turn.message_id
+                and runner._try_agent_verb(agent, "steer", text, session, event=event)):
+            self._steer_receipts[inv_id] = True
+            self._dedup.is_duplicate(inv_id)
+            runner._fold_into_running_turn(agent, session, event)
+        await self._report_steer(invocation)
+
+    async def _report_steer(self, invocation: dict) -> None:
+        inv_id, target = invocation["id"], invocation["steers"]
+        accepted = self._steer_receipts.get(inv_id)
+        if accepted or self._dedup.contains(inv_id):
+            update = {"state": "working", "folded": True}
+        elif accepted is False:
+            update = {"state": "queued", "steers": target}
+        else:
+            # 2026-11-29: after a process restart the claim alone cannot prove delivery.
+            update = {"state": "failed", "steers": target, "error": "Hermes restarted before it could confirm this correction."}
+        if await self._api("POST", f"/v1/agent/invocations/{inv_id}/update", update, quiet=False) is not None:
+            self._steer_receipts.pop(inv_id, None)
 
     async def _where(self, invocation: dict) -> tuple:
         conversation = invocation.get("conversation") or {}

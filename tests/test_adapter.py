@@ -463,6 +463,103 @@ async def test_typing_is_presence_and_the_status_phrase_is_the_activity_line(ada
     assert updates == [{"state": "working", "activity": "is reading plan.md"}]
 
 
+@pytest.fixture
+async def running(adapter):
+    await adapter._deliver(invocation())
+    opening = adapter.handled[0]
+    key = adapter._event_session_key(opening)
+    received = []
+    agent = SimpleNamespace(steer=lambda text: True)
+    state = SimpleNamespace(turn=SimpleNamespace(agent=agent, event=opening))
+    runner = SimpleNamespace(
+        _startup_restore_in_progress=False, _session_key_for_source=lambda source: key,
+        _peek_session_state=lambda key: state, _is_user_authorized_for_source=lambda source: True,
+        _try_agent_verb=lambda agent, verb, text, session, event: received.append((verb, text, event)) or True,
+        _fold_into_running_turn=lambda *args: None,
+    )
+    adapter.gateway_runner = runner
+    follow = invocation(id="INV2", steers="INV1", trigger={"messageId": "M4", "authorId": "ram", "body": "Use the fork"})
+    return follow, received, state
+
+
+async def test_steers_the_target_once_with_the_followup_authors_identity(adapter, api, running):
+    follow, received, _ = running
+    await asyncio.gather(adapter._deliver(follow), adapter._deliver(follow))
+    [(verb, text, event)] = received
+    assert (verb, text, event.source.user_id, event.message_id) == ("steer", "Use the fork", "ram", "M4")
+    assert event.allow_gateway_control is False
+    assert len(adapter.handled) == 1
+    assert api.paths().count("/v1/agent/invocations/INV2/ack") == 1
+    assert updates(api, "INV2") == [{"state": "working", "folded": True}]
+
+
+async def test_steer_rechecks_the_run_after_acknowledgement(adapter, api, running, monkeypatch):
+    follow, received, state = running
+    original = adapter._api
+
+    async def api_call(method, path, *args, **kwargs):
+        if "/ack?steers=" in path:
+            state.turn.agent = SimpleNamespace(steer=lambda text: True)
+        return await original(method, path, *args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_api", api_call)
+    await adapter._deliver(follow)
+    assert received == []
+    assert updates(api, "INV2") == [{"state": "queued", "steers": "INV1"}]
+
+
+@pytest.mark.parametrize("case", ["other turn", "sender blocked", "owner command", "attachment"])
+async def test_steering_preserves_the_session_sender_and_message_gates(adapter, api, running, case):
+    follow, received, _ = running
+    if case == "other turn":
+        follow["steers"] = "another turn"
+    elif case == "sender blocked":
+        adapter.gateway_runner._is_user_authorized_for_source = lambda source: False
+    elif case == "owner command":
+        follow["trigger"]["body"] = "[@Hermes](#member:AG1) /model"
+    else:
+        follow["conversation"]["spaceId"] = ULID_SPACE
+        # Keep the target in this same thread to exercise the attachment branch.
+        _, _, _, source = await adapter._where(follow)
+        adapter._turns[adapter._source_session_key(source)] = next(iter(adapter._turns.values()))
+        follow["trigger"]["body"] = f"[spec](https://acme.test/s/{ULID_SPACE}/b/{'a' * 64})"
+    await adapter._deliver(follow)
+    assert received == []
+    assert "/v1/agent/invocations/INV2/ack" not in api.paths()
+    if case == "other turn":
+        assert updates(api, "INV2") == []
+    elif case == "sender blocked":
+        assert updates(api, "INV2")[0]["state"] == "failed"
+    else:
+        assert updates(api, "INV2") == [{"state": "queued", "steers": "INV1"}]
+
+
+async def test_relisting_confirms_an_accepted_steer_without_injecting_it_twice(adapter, api, running, monkeypatch):
+    follow, received, _ = running
+    original = adapter._api
+
+    async def lose_confirmation(method, path, body=None, **kwargs):
+        if body and body.get("folded"):
+            return None
+        return await original(method, path, body, **kwargs)
+
+    monkeypatch.setattr(adapter, "_api", lose_confirmation)
+    await adapter._deliver(follow)
+    monkeypatch.setattr(adapter, "_api", original)
+    api.listed = [dict(follow, state="working")]
+    await adapter._list()
+    assert len(received) == 1
+    assert updates(api, "INV2") == [{"state": "working", "folded": True}]
+
+
+async def test_restart_reports_an_unconfirmed_claim_without_adopting_it_as_the_parent(adapter, api):
+    api.listed = [invocation(id="INV2", state="working", steers="INV1")]
+    adapter._adopting = True
+    await adapter._list()
+    assert adapter._turns == {} and adapter.handled == []
+    assert updates(api, "INV2")[0]["state"] == "failed"
+
+
 async def test_stop_from_spaces_is_hermes_own_stop(adapter):
     await adapter._deliver(invocation())
     await adapter._on_frame({"kind": "invocation_stop", "invocationId": "INV1"})
@@ -659,7 +756,7 @@ def reasoning(runner, key):
 
 async def test_declares_stop_and_hermess_models_and_reasoning_levels(hermes, api, catalog):
     [body] = declared(api)
-    assert body["stop"] is True
+    assert body["stop"] is True and body["steer"] is True
     model, effort = body["options"]
     assert model == {"type": "select", "key": "model", "label": "Model", "choices": [
         {"id": "anthropic:claude-opus-5-5", "label": "claude-opus-5-5 · Anthropic"},  # the configured model first
