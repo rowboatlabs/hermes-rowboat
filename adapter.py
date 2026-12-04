@@ -69,6 +69,7 @@ MAX_MESSAGE_LENGTH = 16_000
 # The rowboat-spaces skill where it is published (Rowboat spec §8, 2026-10-08): the platform hint points
 # here every turn, so a Hermes that never installed the skill still reads its setup, the tools and files.
 SKILL_URL = "https://raw.githubusercontent.com/rowboatlabs/rowboat/main/skills/rowboat-spaces/SKILL.md"
+POST_MESSAGE_REQUIRED = "Use Rowboat's post_message tool to publish to chat. Ordinary assistant text stays in Hermes."
 _TRUTHY = {"1", "true", "yes", "on"}
 _TOKEN = re.compile(r"\[([^\]]*)\]\(#([a-z]+)(?::([^)\s]+))?\)")
 # A file in a message (Rowboat spec §8, "Files in a message"): a link to a blob of the space,
@@ -917,6 +918,10 @@ class RowboatAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None):
         turn = self._turn_for_chat(chat_id)
+        if not reply_to and not (metadata or {}).get("notify"):
+            # Hermes's generic send_message tool calls the live adapter directly (2026-12-04).
+            # Return a delivery error to its caller instead of confirming an unpublished message.
+            return SendResult(success=False, error=POST_MESSAGE_REQUIRED)
         if turn:
             turn.produced_output = True
         if turn and turn.owner_command and reply_to == turn.message_id and (metadata or {}).get("notify"):
@@ -929,6 +934,9 @@ class RowboatAdapter(BasePlatformAdapter):
         # The gateway also calls send for partial output and background turns (2026-12-03).
         # The model already has the authenticated Rowboat post_message tool.
         return SendResult(success=True)
+
+    def _send_retry_is_final(self, result):
+        return result.error == POST_MESSAGE_REQUIRED
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False):
         approval_id = self._approval_cards.pop(message_id, None)

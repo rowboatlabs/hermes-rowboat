@@ -227,7 +227,10 @@ async def test_gateway_text_and_edits_stay_in_hermes(adapter, api):
     await adapter._deliver(invocation())
     before = len(api.calls)
     for chat in (f"{SPACE}/{ROOT}", "DM1"):
-        assert (await adapter.send(chat, "Private runtime recap")).success
+        assert (await adapter.send(chat, "Private runtime recap", metadata={"notify": True})).success
+        direct = await adapter.send(chat, "Hello from the generic send tool")
+        assert not direct.success and "post_message" in direct.error
+        assert adapter._send_retry_is_final(direct)
         assert (await adapter.edit_message(chat, "R1", "Private stream update")).success
     assert len(api.calls) == before
     assert adapter._turn_for_chat(f"{SPACE}/{ROOT}").produced_output
@@ -296,7 +299,7 @@ async def test_after_a_restart_it_settles_what_the_previous_run_acknowledged(ada
     key = next(iter(adapter._turns))
     if resumed:
         adapter._active_sessions[key] = asyncio.Event()
-        await adapter.send(f"{SPACE}/{ROOT}", "Here's the plan")
+        await adapter.send(f"{SPACE}/{ROOT}", "Here's the plan", metadata={"notify": True})
     gate.set()
     await asyncio.sleep(0.3)
     adapter._active_sessions.pop(key, None)
