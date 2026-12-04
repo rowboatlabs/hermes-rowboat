@@ -166,7 +166,7 @@ async def test_an_invocation_becomes_one_turn_in_the_threads_session(adapter, ap
     # asked, everyone as a token the agent can copy to mention them.
     assert event.channel_context == (
         "[Earlier in this thread]\n[@Ramnique](#member:ram): Deploy is at 3pm\n[@Harsh](#member:harsh): Migration first"
-        "\n\n[You are [@Hermes](#member:AG1); the new message is from [@Harsh](#member:harsh)]"
+        f"\n\n[You are [@Hermes](#member:AG1); the new message is from [@Harsh](#member:harsh); spaceId {SPACE}, threadRoot {ROOT}]"
     )
     assert ("POST", "/v1/agent/invocations/INV1/ack") in [(m, p) for m, p, _ in api.calls]
 
@@ -223,21 +223,30 @@ async def test_delivers_once_and_never_into_a_busy_thread(adapter):
 # --- the send path ---------------------------------------------------------------------
 
 
-async def test_replies_post_in_the_thread_and_home_posts_at_the_top(adapter, api):
+async def test_gateway_text_and_edits_stay_in_hermes(adapter, api):
     await adapter._deliver(invocation())
-    sent = await adapter.send(f"{SPACE}/{ROOT}", "Migration, then deploy.")
-    assert sent.success and sent.message_id == "R1"
-    method, path, body = api.calls[-1]
-    assert (method, path) == ("POST", f"/v1/spaces/{SPACE}/messages")
-    assert body == {"body": "Migration, then deploy.", "actingMode": "direct", "threadRoot": ROOT}
-    assert adapter._turn_for_chat(f"{SPACE}/{ROOT}").replied
-    await adapter.send("DM1", "Your digest.")
-    assert api.calls[-1][2] == {"body": "Your digest.", "actingMode": "direct"}
+    before = len(api.calls)
+    for chat in (f"{SPACE}/{ROOT}", "DM1"):
+        assert (await adapter.send(chat, "Private runtime recap", metadata={"notify": True})).success
+        direct = await adapter.send(chat, "Hello from the generic send tool")
+        assert not direct.success and "post_message" in direct.error
+        assert adapter._send_retry_is_final(direct)
+        assert (await adapter.edit_message(chat, "R1", "Private stream update")).success
+    assert len(api.calls) == before
+    assert adapter._turn_for_chat(f"{SPACE}/{ROOT}").produced_output
 
 
-async def test_edits_go_to_the_edit_route(adapter, api):
-    result = await adapter.edit_message(f"{SPACE}/{ROOT}", "R1", "Better.")
-    assert result.success and api.calls[-1][1] == f"/v1/spaces/{SPACE}/messages/R1/edit"
+async def test_owner_model_command_can_show_its_gateway_confirmation(adapter, api):
+    adapter.owner_commands = True
+    await adapter._deliver(invocation(trigger={"body": "/model", "authorId": "ram", "messageId": TRIGGER}))
+    before = len(api.calls)
+    chat = f"{SPACE}/{ROOT}"
+    await adapter.send(chat, "Unrelated background output")
+    await adapter.send(chat, "Status for another message", reply_to="other", metadata={"notify": True})
+    assert len(api.calls) == before
+    sent = await adapter.send(chat, "Current model: Hermes", reply_to=TRIGGER, metadata={"notify": True})
+    assert sent.success
+    assert api.calls[-1][2] == {"body": "Current model: Hermes", "actingMode": "direct", "threadRoot": ROOT}
 
 
 # --- the platform's own behavior -----------------------------------------------------------
@@ -257,7 +266,7 @@ async def test_the_session_release_reports_the_outcome(adapter, api, outcome, re
     await adapter._deliver(invocation())
     key = next(iter(adapter._turns))
     turn = adapter._turns[key]
-    turn.outcome, turn.replied = outcome, replied
+    turn.outcome, turn.produced_output = outcome, replied
     adapter._active_sessions.pop(key)  # Hermes releases the session
     await adapter._finish(key, turn)
     update = [b for m, p, b in api.calls if p == "/v1/agent/invocations/INV1/update"]
@@ -290,7 +299,7 @@ async def test_after_a_restart_it_settles_what_the_previous_run_acknowledged(ada
     key = next(iter(adapter._turns))
     if resumed:
         adapter._active_sessions[key] = asyncio.Event()
-        await adapter.send(f"{SPACE}/{ROOT}", "Here's the plan")
+        await adapter.send(f"{SPACE}/{ROOT}", "Here's the plan", metadata={"notify": True})
     gate.set()
     await asyncio.sleep(0.3)
     adapter._active_sessions.pop(key, None)
@@ -341,7 +350,7 @@ async def test_a_turn_hermes_will_resume_after_shutting_down_stays_working(adapt
     await adapter._deliver(invocation())
     key = next(iter(adapter._turns))
     turn = adapter._turns[key]
-    turn.replied = True  # "Hermes is shutting down" is a post, not an answer
+    turn.produced_output = True  # "Hermes is shutting down" is a post, not an answer
     adapter._active_sessions.pop(key)
     await adapter._finish(key, turn)
     assert updates(api) == expected  # marked: left for the next start; completed in the drain: reported
@@ -589,19 +598,9 @@ async def test_stop_from_spaces_is_hermes_own_stop(adapter):
     assert stop.source.chat_id == f"{SPACE}/{ROOT}" and stop.allow_gateway_control is True
 
 
-async def test_standalone_send_posts_on_the_agents_key(monkeypatch):
-    seen = []
-
-    def handler(request):
-        seen.append((request.headers["authorization"], request.url.path, json.loads(request.content)))
-        return httpx.Response(200, json={"message": {"id": "R9"}})
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-    config = PlatformConfig(enabled=True, extra={"url": "http://rowboat.test", "agent_key": "rbk_test"})
-    result = await mod._standalone_send(config, "DM1", "Nightly summary")
-    assert result == {"success": True, "message_id": "R9"}
-    assert seen == [("Bearer rbk_test", "/v1/spaces/DM1/messages", {"body": "Nightly summary", "actingMode": "direct"})]
+async def test_standalone_sender_explains_how_to_publish_a_scheduled_result():
+    result = await mod._standalone_send(None, "DM1", "Private summary")
+    assert "post_message" in result["error"]
 
 
 def test_the_setup_wizard_leaves_a_complete_setup(monkeypatch):
