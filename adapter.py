@@ -244,7 +244,8 @@ class _Turn:
     message_id: str
     chat_id: str
     source: Any
-    replied: bool = False
+    produced_output: bool = False
+    owner_command: bool = False
     outcome: Optional[ProcessingOutcome] = None
     activity: Optional[str] = None
     typing_at: float = 0.0
@@ -581,6 +582,8 @@ class RowboatAdapter(BasePlatformAdapter):
                 # Hermes commands only from the agent's owner, and only when the owner turned them on.
                 allow_gateway_control=self.owner_commands and bool(author) and author == self._me.get("ownerId"),
             )
+            # Owner controls have a gateway-generated confirmation (2026-12-03).
+            turn.owner_command = event.allow_gateway_control and event.get_command() in {"model", "reload-mcp", "sethome", "set-home"}
             turn.applied = await self._apply_options(event, invocation.get("options"))
             await self.handle_message(event)
             self._spawn(self._watch(key, turn))
@@ -816,7 +819,7 @@ class RowboatAdapter(BasePlatformAdapter):
             update = {"state": "cancelled"}
         elif turn.outcome == ProcessingOutcome.FAILURE:
             update = {"state": "failed", "error": "Hermes could not finish this turn"}
-        elif turn.outcome == ProcessingOutcome.SUCCESS or turn.replied:
+        elif turn.outcome == ProcessingOutcome.SUCCESS or turn.produced_output:
             update = {"state": "done"}
         elif turn.adopted:
             update = {"state": "failed", "error": "Hermes restarted before finishing this"}
@@ -844,7 +847,7 @@ class RowboatAdapter(BasePlatformAdapter):
         only a name. Its Slack adapter adds the sender's `<@U…>` id there for the same reason."""
         me = self._me or {}
         own = re.sub(r"[\[\]\n]", " ", str(me.get("displayName") or "")).strip() or str(me.get("id") or "")
-        sender = f"[You are [@{own}](#member:{me.get('id')}); the new message is from {await self._token(author)}]"
+        sender = f"[You are [@{own}](#member:{me.get('id')}); the new message is from {await self._token(author)}; spaceId {space}, threadRoot {root}]"
         earlier = await self._earlier(space, root, trigger_id)
         return f"{earlier}\n\n{sender}" if earlier else sender
 
@@ -913,15 +916,19 @@ class RowboatAdapter(BasePlatformAdapter):
         return next((t for t in self._turns.values() if t.chat_id == chat_id), None)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None):
-        space, root = _chat(chat_id)
-        body = {"body": (content or "").strip() or "…", "actingMode": "direct", **({"threadRoot": root} if root else {})}
-        posted = await self._api("POST", f"/v1/spaces/{space}/messages", body, quiet=False)
-        if not posted:
-            return SendResult(success=False, error="Rowboat did not accept the message", retryable=True)
         turn = self._turn_for_chat(chat_id)
         if turn:
-            turn.replied = True
-        return SendResult(success=True, message_id=(posted.get("message") or {}).get("id"))
+            turn.produced_output = True
+        if turn and turn.owner_command and reply_to == turn.message_id and (metadata or {}).get("notify"):
+            space, root = _chat(chat_id)
+            posted = await self._api("POST", f"/v1/spaces/{space}/messages",
+                                     {"body": content, "actingMode": "direct", "threadRoot": root}, quiet=False)
+            if not posted:
+                return SendResult(success=False, error="Rowboat did not accept the command response", retryable=True)
+            return SendResult(success=True, message_id=posted["message"]["id"])
+        # The gateway also calls send for partial output and background turns (2026-12-03).
+        # The model already has the authenticated Rowboat post_message tool.
+        return SendResult(success=True)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False):
         approval_id = self._approval_cards.pop(message_id, None)
@@ -930,10 +937,7 @@ class RowboatAdapter(BasePlatformAdapter):
             self._approvals.pop(approval_id, None)
             await self._api("POST", f"/v1/agent/approvals/{approval_id}/close", {"state": "expired"})
             return SendResult(success=True, message_id=message_id)
-        space, _ = _chat(chat_id)
-        body = {"body": (content or "").strip() or "…", "actingMode": "direct"}
-        ok = await self._api("POST", f"/v1/spaces/{space}/messages/{message_id}/edit", body)
-        return SendResult(success=ok is not None, message_id=message_id, **({} if ok is not None else {"error": "edit failed"}))
+        return SendResult(success=True)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Typing in the thread, and Hermes's status phrase as the invocation's activity line."""
@@ -1045,20 +1049,8 @@ def _env_enablement() -> dict | None:
 
 
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
-    """Cron delivery from a process without the live gateway: one post on the agent's key."""
-    import httpx
-
-    url, key = _settings(pconfig)
-    if not (url and key):
-        return {"error": "ROWBOAT_URL and ROWBOAT_AGENT_KEY must be set"}
-    space, root = _chat(chat_id)
-    root = root or thread_id
-    body = {"body": (message or "").strip() or "…", "actingMode": "direct", **({"threadRoot": root} if root else {})}
-    async with httpx.AsyncClient(base_url=url.rstrip("/"), headers={"authorization": f"Bearer {key}"}, timeout=30.0) as client:
-        res = await client.post(f"/v1/spaces/{space}/messages", json=body)
-    if res.status_code >= 400:
-        return {"error": f"Rowboat answered {res.status_code}: {res.text[:200]}"}
-    return {"success": True, "message_id": (res.json().get("message") or {}).get("id")}
+    """A standalone sender has no model turn in which to choose a chat reply."""
+    return {"error": "Use the Rowboat post_message tool inside the scheduled task to send its result."}
 
 
 # The same settings SETUP.md has an agent save: the tools over MCP on the same key, and the quiet
@@ -1119,7 +1111,7 @@ def register(ctx):
         allow_update_command=False,
         platform_hint=(
             "You are a member of a Rowboat Space, a team chat. Each conversation is one thread and you "
-            "reply in it; replies render as Markdown. Messages reach you when someone mentions you (in a DM, "
+            "use the Rowboat post_message tool for every reply, including a greeting, your final answer and a later background result. Use the spaceId and threadRoot in the request. Ordinary assistant text stays in Hermes. Messages reach you when someone mentions you (in a DM, "
             "every message does), with what the thread said since your last reply. People appear as mention "
             "tokens like [@Name](#member:id): to mention someone, copy their token exactly; a bare @Name is plain "
             "text that reaches no one. Agents see only messages that mention them. Whenever you need a person or "

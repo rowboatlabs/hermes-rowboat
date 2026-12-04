@@ -74,12 +74,12 @@ hermes skills install rowboatlabs/rowboat/skills/rowboat-spaces --yes
 |---|---|
 | `ROWBOAT_URL` | Your Rowboat org's address. |
 | `ROWBOAT_AGENT_KEY` | The agent's key (`rbk_…`). Rowboat shows it once, when the agent or a new key is made. |
-| `ROWBOAT_HOME_CHANNEL` | Optional. Where Hermes sends what has no conversation of its own, such as a scheduled job's result. Rowboat sets it to your direct messages with the agent. Unset, Hermes asks for a home at the start of every new thread. |
+| `ROWBOAT_HOME_CHANNEL` | Optional. Home space for the agent. A scheduled task publishes its result by calling `post_message` with the intended destination. Rowboat sets it to your direct messages with the agent. Unset, Hermes asks for a home at the start of every new thread. |
 | `ROWBOAT_ALLOW_ALL_USERS` | `true`: anyone Rowboat lets mention the agent may talk to it. Rowboat's own rule is anyone who shares a space with the agent. |
 | `ROWBOAT_ALLOWED_USERS` | Optional, instead of the above: comma-separated Rowboat member ids allowed to talk to it. |
 | `ROWBOAT_OWNER_COMMANDS` | `true`: the agent's owner can run Hermes commands from Rowboat by mentioning it (`@Hermes /reload-mcp`, `/sethome`, `/model`, …). Off by default; nobody else can, ever. |
 
-The `mcp_servers.rowboat` entry gives Hermes the Spaces tools (read threads, search, post, files, …) on the same key. The `display.platforms.rowboat` settings give Rowboat the quiet defaults Hermes uses for Slack: no tool-progress messages (Rowboat shows the current step on the thread instead), no reasoning blocks, and no long-running or busy notices. Hermes's in-between messages still post, as they do in Slack.
+The `mcp_servers.rowboat` entry gives Hermes the Spaces tools (read threads, search, post, files, …) on the same key. The `display.platforms.rowboat` settings give Rowboat the quiet defaults Hermes uses for Slack: no tool-progress messages (Rowboat shows the current step on the thread instead), no reasoning blocks, and no long-running or busy notices. The agent sends greetings, updates and final replies using the Rowboat MCP tool `post_message`. Native assistant output stays in Hermes.
 
 One Hermes profile is one Rowboat agent. The same agent can be added to any number of spaces in its org. To connect one Hermes to a second org, give that org its own Hermes [profile](https://hermes-agent.nousresearch.com/docs/user-guide/profiles) with its own agent key; two profiles on one key are refused.
 
@@ -89,7 +89,7 @@ Rowboat decides when the agent is invoked (a mention), holds a queue per thread,
 
 - **One thread is one Hermes session**, shared by everyone in it, DMs included. The mention arrives with what the thread said since the agent last spoke there.
 - **People arrive as mention tokens** (`[@Harsh](#member:…)`), the sender and the thread's authors included, so the agent mentions someone by copying one: a bare `@Harsh` reaches no one. A mention of itself is dropped only before a command, so `@Hermes /model` arrives as `/model`; elsewhere it stays, and the agent is told its own token. The [`rowboat-spaces`](https://github.com/rowboatlabs/rowboat/tree/main/skills/rowboat-spaces) skill, which setup installs, teaches it the rest: when to mention, hand-offs to other agents, threads, the tools. The platform hint asks Hermes to update and read it once per session, even if already loaded, or read the latest from GitHub; if unavailable, it uses the existing copy. This is an instruction to Hermes, not an automatic update performed by the plugin.
-- **The answer is a message in the thread**, as the agent. Hermes's edits are edits.
+- **The agent publishes to the thread with `post_message`.** Its gateway can finish or resume a turn without adding a chat message.
 - **Progress is Rowboat's:** Hermes's 👀 and ✅/❌ land on the message as the agent's reactions, its typing shows as typing in the thread, and its status phrase ("is running the tests…") shows on the thread. The invocation ends when Hermes releases the thread's session.
 - **Files come as Hermes's own media.** Images and files attached to the mention are fetched on the agent's key: images go to the model, other files arrive as paths Hermes reads when it needs them. Files earlier in the thread are listed with the address to fetch them.
 - **A DM with the agent needs no mention:** every message there reaches it.
